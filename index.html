@@ -7,6 +7,7 @@
   <!-- Firebase SDK -->
 <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
 <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script>
 // ✅ FIX: แจ้งเตือนชัดเจนถ้าโหลด Firebase SDK ไม่สำเร็จ (เน็ตร้านบล็อก CDN / ไม่มีเน็ต)
 // เดิมหน้าจอขึ้นปกติแต่กดอะไรก็ไม่ทำงาน โดยไม่บอกสาเหตุ
@@ -595,6 +596,11 @@ window.addEventListener('DOMContentLoaded', () => {
 </div>
 <!-- ================= จบส่วนระบบเรียกเก็บเงิน ================= -->
 
+<!-- ================= ส่วนรับออเดอร์จากลูกค้า (QR) & เรียกพนักงาน ================= -->
+<div id="serviceCallAlertsSection" style="max-width:1100px; margin:8px auto 0;"></div>
+<div id="customerPendingSection" style="max-width:1100px; margin:8px auto 0;"></div>
+<!-- ================= จบส่วนรับออเดอร์จากลูกค้า (QR) ================= -->
+
 <!-- ================= ระบบจองโต๊ะ ================= -->
 <div id="reservationBar">
   <span class="res-label">📋 จองโต๊ะ:</span>
@@ -683,10 +689,11 @@ window.addEventListener('DOMContentLoaded', () => {
 
 <div id="tableButtons"></div>
 
-<h2>เปลี่ยนชื่อโต๊ะ</h2>
+<h2>🪑 ย้ายโต๊ะ (ลูกค้าย้ายที่นั่ง)</h2>
+<div style="font-size:13px;color:#666;margin:-8px 0 8px;">ย้ายออเดอร์ทั้งหมด (รวมที่เสิร์ฟแล้ว) จำนวนคน และบิลแคชเชียร์ไปโต๊ะใหม่</div>
 <input type="text" id="oldTableName" placeholder="โต๊ะเดิม">
 <input type="text" id="newTableName" placeholder="โต๊ะใหม่">
-<button class="order-button move-button" onclick="changeTableName()">ย้ายโต๊ะ</button>
+<button class="order-button move-button" onclick="changeTableName()">🪑 ย้ายโต๊ะ</button>
 
 <div id="tableOrders">
   <h2>คิว</h2>
@@ -2105,6 +2112,12 @@ function insertOrderRow(tbody, o, displayQty, isReady, mins, unitFlag) {
         };
     };
     tableCell.appendChild(tableLabel);
+    if (o.source === 'customer') {
+        const qrTag = document.createElement('span');
+        qrTag.textContent = '📱 ลูกค้าสั่ง';
+        qrTag.style.cssText = 'display:inline-block; background:#fff0e8; color:#d95d24; border:1px solid #f6c9b2; font-size:11px; font-weight:700; padding:2px 7px; border-radius:999px; margin-left:6px; vertical-align:middle;';
+        tableCell.appendChild(qrTag);
+    }
     // -----------------------------------------
 
     // ใส่ชื่อเมนู (ถ้าเสร็จแล้วให้ขีดฆ่า)
@@ -2327,6 +2340,9 @@ async function smartMoveTable(oldName, newName, opts) {
 
     const items = collectActiveTableItems(oldName, oldClosedMs);
     if (items.length === 0) {
+        if ((POS_OPEN && POS_OPEN[oldKey]) || (BILL_REQ && BILL_REQ[oldKey])) {
+            return moveAllTableData(oldName, newName);
+        }
         alert('ไม่พบรายการอาหารของ โต๊ะ ' + oldName + ' ในรอบปัจจุบันครับ');
         return;
     }
@@ -2648,64 +2664,276 @@ async function executeSelectedTableMove(oldName, newName, selectedItems, totalIt
 }
 /* ================= จบระบบย้ายโต๊ะอัจฉริยะ ================= */
 
-// ✅ FIX: ย้ายข้อมูลโต๊ะแบบครบวงจร (orders, completedOrders รอบปัจจุบัน, guestCounts, billing_requests)
-// และปรับ timestamp หากโต๊ะปลายทางเพิ่งปิดบิลไปเมื่อไม่นานในวันเดียวกัน เพื่อไม่ให้เครื่องเก็บเงินมองข้ามว่าเป็นรอบเก่าของโต๊ะปลายทาง
+function matchAwayForTable(orderTable, dineTable) {
+    const o = String(orderTable == null ? '' : orderTable).trim();
+    const t = String(dineTable == null ? '' : dineTable).trim();
+    const pfx = 'กลับบ้าน';
+    if (!o || !/^\d+$/.test(t)) return false;
+    return o.indexOf(pfx) === 0 && o.slice(pfx.length).trim() === t;
+}
+function renameAwayOrderTable(oldAway, newTable) {
+    const s = String(oldAway == null ? '' : oldAway).trim();
+    const pfx = 'กลับบ้าน';
+    if (s.indexOf(pfx) !== 0) return s;
+    const rest = s.slice(pfx.length);
+    const sp = /^\s+/.test(rest) ? ' ' : '';
+    return pfx + sp + String(newTable).trim();
+}
+
+// ✅ FIX: ย้ายข้อมูลโต๊ะแบบครบวงจรในคำสั่งเดียว (orders, completedOrders รอบปัจจุบัน, ของกลับบ้านที่ผูกกับโต๊ะ,
+// guestCounts, billing_requests, บิลที่แคชเชียร์นับค้างไว้, และจบรอบโต๊ะเดิมใน lastClosed)
+// พร้อมปรับ timestamp หากโต๊ะปลายทางเพิ่งปิดบิลไปเมื่อไม่นานในวันเดียวกัน เพื่อไม่ให้มองข้ามว่าเป็นรอบเก่าของโต๊ะปลายทาง
+let _tableMoveBusy = false;
 async function moveAllTableData(oldName, newName) {
+    if (_tableMoveBusy) return;
+    _tableMoveBusy = true;
     try {
         const oldKey = fbKeySafe(oldName), newKey = fbKeySafe(newName);
-        if (!oldKey || !newKey || oldName === newName) return;
+        if (!oldKey || !newKey || oldKey === newKey) return;
 
-        const [oldLcSnap, newLcSnap] = await Promise.all([
+        const todayStr = localDateStr();
+        const hasOpenLines = o => !!(o && o.lines && Object.keys(o.lines).length > 0);
+        const calcOpenTotal = o => {
+            if (!o || !o.lines) return 0;
+            let t = 0;
+            Object.keys(o.lines).forEach(k => { const l = o.lines[k]; t += (Number(l.price) || 0) * (Number(l.qty) || 0); });
+            return Math.max(0, t - (Number(o.discount) || 0));
+        };
+
+        const [oldLcSnap, newLcSnap, srcOpenSnap, dstOpenSnap, srcCallSnap, srcGuestSnap, dstGuestSnap] = await Promise.all([
             db.ref(POS_PATH + 'lastClosed/' + oldKey).once('value'),
-            db.ref(POS_PATH + 'lastClosed/' + newKey).once('value')
+            db.ref(POS_PATH + 'lastClosed/' + newKey).once('value'),
+            db.ref(POS_PATH + 'open/' + oldKey).once('value'),
+            db.ref(POS_PATH + 'open/' + newKey).once('value'),
+            db.ref(BASE_PATH + 'billing_requests/' + oldKey).once('value'),
+            db.ref(GUEST_PATH + todayStr + '/' + oldKey).once('value'),
+            db.ref(GUEST_PATH + todayStr + '/' + newKey).once('value')
         ]);
-        const oldClosedMs = tsMs(oldLcSnap.val() || '');
-        const newClosedMs = tsMs(newLcSnap.val() || '');
-        const minValidTs = newClosedMs > 0 ? localStamp(new Date(newClosedMs + 10)) : '';
 
-        // 1. ย้าย orders (ที่ยังไม่เสิร์ฟ)
-        const orderUpdates = {};
-        orders.forEach(d => {
-            if (d.table === oldName) {
-                orderUpdates[d.id + '/table'] = newName;
-                if (newClosedMs > 0 && tsMs(d.timestamp) <= newClosedMs) {
-                    orderUpdates[d.id + '/timestamp'] = minValidTs;
-                }
-            }
-        });
-        if (Object.keys(orderUpdates).length > 0) {
-            await db.ref(BASE_PATH + 'orders').update(orderUpdates);
+        const srcOpen = srcOpenSnap.val(), dstOpen = dstOpenSnap.val();
+        if (hasOpenLines(srcOpen) && hasOpenLines(dstOpen)) {
+            alert('โต๊ะ ' + oldName + ' และโต๊ะ ' + newName + ' ต่างก็มีบิลที่แคชเชียร์นับจานไว้แล้ว\nกรุณาไปกด "ย้ายบิลไปให้โต๊ะอื่นจ่าย" ที่เครื่องแคชเชียร์แทนครับ');
+            return;
         }
 
+        const oldClosedVal = oldLcSnap.val() || '';
+        const newClosedVal = newLcSnap.val() || '';
+        const oldClosedMs = tsMs(oldClosedVal);
+        const newClosedMs = tsMs(newClosedVal);
+        const minValidTs = newClosedMs > 0 ? localStamp(new Date(newClosedMs + 1000)) : '';
+
+        // ตรวจสอบของกลับบ้านที่ผูกกับโต๊ะเดิม (เช่น "กลับบ้าน 18" ➜ "กลับบ้าน 11")
+        const awayMoves = [], awaySeen = {};
+        if (isDineInTable(oldName) && isDineInTable(newName)) {
+            const linkedElsewhere = {}, srcLinkedMap = {};
+            Object.keys(POS_OPEN || {}).forEach(k => {
+                String((POS_OPEN[k] || {}).linked || '').split(', ').forEach(n => {
+                    n = n.trim(); if (!n) return;
+                    if (k === oldKey) srcLinkedMap[fbKeySafe(n)] = n;
+                    else linkedElsewhere[fbKeySafe(n)] = 1;
+                });
+            });
+            if (srcOpen && srcOpen.linked) {
+                String(srcOpen.linked).split(', ').forEach(n => {
+                    n = n.trim(); if (n) srcLinkedMap[fbKeySafe(n)] = n;
+                });
+            }
+            const addAway = (name) => {
+                const ok = fbKeySafe(name); if (!ok || awaySeen[ok]) return;
+                awaySeen[ok] = 1;
+                const nn = renameAwayOrderTable(name, newName);
+                if (nn && nn !== name) awayMoves.push({ oldName: name, newName: nn, oldKey: ok, newKey: fbKeySafe(nn) });
+            };
+            // 1) ที่ผูกเข้าบิลโต๊ะนี้ไว้แล้ว -> ย้ายตามอัตโนมัติ
+            Object.keys(srcLinkedMap).forEach(ok => {
+                const nm = srcLinkedMap[ok];
+                if (matchAwayForTable(nm, oldName)) addAway(nm);
+            });
+            // 2) ที่ยังไม่ได้ผูกเข้าบิล แต่มีออเดอร์กลับบ้านเลขเดียวกับโต๊ะเดิม -> ถามยืนยันก่อน
+            const candMap = {};
+            const scanCand = (o) => {
+                if (!o || !o.table || !matchAwayForTable(o.table, oldName)) return;
+                const ak = fbKeySafe(String(o.table));
+                if (!ak || awaySeen[ak] || linkedElsewhere[ak] || hasOpenLines(POS_OPEN && POS_OPEN[ak])) return;
+                const ts = o.timestamp || o.completedAt;
+                if (!ts || String(ts).slice(0, 10) !== todayStr) return;
+                const lc = tsMs((POS_LASTC && POS_LASTC[ak]) || '');
+                if (lc && tsMs(ts) <= lc) return;
+                if (!candMap[ak]) candMap[ak] = { key: ak, name: String(o.table), qty: 0 };
+                candMap[ak].qty += Number(o.quantity) || 1;
+            };
+            (orders || []).forEach(scanCand);
+            (completedOrdersWithKeys || []).forEach(({ data }) => scanCand(data));
+            const cand = Object.values(candMap);
+            if (cand.length > 0) {
+                const aq = cand.reduce((s, x) => s + x.qty, 0);
+                const oldNames = cand.map(x => x.name).join(', ');
+                const newNames = cand.map(x => renameAwayOrderTable(x.name, newName)).join(', ');
+                if (confirm('พบออเดอร์กลับบ้าน "' + oldNames + '" (' + aq + ' ถุง) ค้างอยู่ด้วย\nเป็นของลูกค้าโต๊ะ ' + oldName + ' ที่ย้ายไปโต๊ะ ' + newName + ' ใช่ไหม?\n\nตกลง = ย้ายเป็น "' + newNames + '" ตามไปด้วย\nยกเลิก = ไม่ต้องย้าย (เป็นลูกค้ากลับบ้านคนละคน)')) {
+                    cand.forEach(x => addAway(x.name));
+                }
+            }
+        }
+
+        const awayLcSnaps = awayMoves.length ? await Promise.all(
+            awayMoves.reduce((arr, am) => arr.concat([
+                db.ref(POS_PATH + 'lastClosed/' + am.oldKey).once('value'),
+                db.ref(POS_PATH + 'lastClosed/' + am.newKey).once('value')
+            ]), [])
+        ) : [];
+
+        const upd = {};
+        const stamp = localStamp();
+        let nOrders = 0, nQty = 0, awayQty = 0;
+
+        // 1. ย้าย orders (ที่ยังไม่เสิร์ฟ)
+        const oldNameStr = String(oldName).trim();
+        (orders || []).forEach(d => {
+            if (!d || String(d.table == null ? '' : d.table).trim() !== oldNameStr) return;
+            upd[BASE_PATH + 'orders/' + d.id + '/table'] = newName;
+            if (newClosedMs > 0 && tsMs(d.timestamp) <= newClosedMs) {
+                upd[BASE_PATH + 'orders/' + d.id + '/timestamp'] = minValidTs;
+            }
+            nOrders++; nQty += Number(d.quantity) || 1;
+        });
+
         // 2. ย้าย completedOrders ของวันนี้และรอบปัจจุบัน
-        const todayStr = localDateStr();
-        const compUpdates = {};
         (completedOrdersWithKeys || []).forEach(({ key, data }) => {
-            if (!data || data.table !== oldName) return;
+            if (!data || String(data.table == null ? '' : data.table).trim() !== oldNameStr) return;
             const ts = data.timestamp || data.completedAt;
             if (!ts || String(ts).slice(0, 10) !== todayStr) return;
             if (oldClosedMs && tsMs(ts) <= oldClosedMs) return;
-            compUpdates[key + '/table'] = newName;
-            if (newClosedMs > 0 && tsMs(data.timestamp) <= newClosedMs) {
-                compUpdates[key + '/timestamp'] = minValidTs;
+            upd[BASE_PATH + 'completedOrders/' + key + '/table'] = newName;
+            if (newClosedMs > 0 && tsMs(ts) <= newClosedMs) {
+                upd[BASE_PATH + 'completedOrders/' + key + '/timestamp'] = minValidTs;
+            }
+            nOrders++; nQty += Number(data.quantity) || 1;
+        });
+
+        // 2.5 ย้ายออเดอร์กลับบ้านที่ผูกกับโต๊ะ (เฉพาะรอบปัจจุบันของชื่อกลับบ้านนั้น)
+        const awayRenameMap = {};
+        awayMoves.forEach((am, idx) => {
+            const lcAwSrcMs = tsMs(awayLcSnaps[idx * 2].val() || '');
+            const lcAwDstMs = tsMs(awayLcSnaps[idx * 2 + 1].val() || '');
+            const bumpAwTs = lcAwDstMs > 0 ? localStamp(new Date(lcAwDstMs + 1000)) : '';
+            (orders || []).forEach(d => {
+                if (!d || !d.table || fbKeySafe(String(d.table)) !== am.oldKey) return;
+                const ms = tsMs(d.timestamp);
+                if (!ms || localDateStr(new Date(ms)) !== todayStr) return;
+                if (lcAwSrcMs && ms <= lcAwSrcMs) return;
+                upd[BASE_PATH + 'orders/' + d.id + '/table'] = am.newName;
+                if (lcAwDstMs > 0 && ms <= lcAwDstMs) upd[BASE_PATH + 'orders/' + d.id + '/timestamp'] = bumpAwTs;
+                awayQty += Number(d.quantity) || 1;
+            });
+            (completedOrdersWithKeys || []).forEach(({ key, data }) => {
+                if (!data || !data.table || fbKeySafe(String(data.table)) !== am.oldKey) return;
+                const ts = data.timestamp || data.completedAt;
+                if (!ts || String(ts).slice(0, 10) !== todayStr) return;
+                const ms = tsMs(ts);
+                if (lcAwSrcMs && ms <= lcAwSrcMs) return;
+                upd[BASE_PATH + 'completedOrders/' + key + '/table'] = am.newName;
+                if (lcAwDstMs > 0 && tsMs(data.timestamp) <= lcAwDstMs) upd[BASE_PATH + 'completedOrders/' + key + '/timestamp'] = bumpAwTs;
+                awayQty += Number(data.quantity) || 1;
+            });
+            awayRenameMap[am.oldName] = am.newName;
+            upd[POS_PATH + 'lastClosed/' + am.oldKey] = stamp;
+            if (POS_OPEN && POS_OPEN[am.oldKey] && !hasOpenLines(POS_OPEN[am.oldKey])) {
+                upd[POS_PATH + 'open/' + am.oldKey] = null;
             }
         });
-        if (Object.keys(compUpdates).length > 0) {
-            await db.ref(BASE_PATH + 'completedOrders').update(compUpdates);
-        }
 
         // 3. ย้าย billing_requests ถ้าโต๊ะเดิมเรียกเช็คบิลค้างไว้
-        if (BILL_REQ && BILL_REQ[oldKey]) {
-            const brUpdates = {};
-            brUpdates[newKey] = { table: newName, timestamp: BILL_REQ[oldKey].timestamp || localStamp() };
-            brUpdates[oldKey] = null;
-            db.ref(BASE_PATH + 'billing_requests').update(brUpdates).catch(() => {});
+        const srcCall = srcCallSnap.val();
+        if (srcCall) {
+            upd[BASE_PATH + 'billing_requests/' + newKey] = Object.assign({}, typeof srcCall === 'object' ? srcCall : {}, { table: newName });
+            upd[BASE_PATH + 'billing_requests/' + oldKey] = null;
         }
 
-        // 4. ย้ายจำนวนลูกค้าของรอบปัจจุบัน
-        moveGuestRound(oldName, newName);
+        // 4. ย้ายจำนวนลูกค้าของรอบปัจจุบัน (รวมใน atomic update เดียวกัน)
+        let movedGuests = 0, dstActiveGuests = 0;
+        if (isDineInTable(oldName) && isDineInTable(newName)) {
+            const now = Date.now();
+            const cur = latestSeating(srcGuestSnap.val());
+            const dstCur = latestSeating(dstGuestSnap.val());
+            const dstActive = isCurrentGuestRound(dstCur, newClosedVal, now);
+            if (dstActive) dstActiveGuests = Number(dstCur.rec.count) || 0;
+            if (isCurrentGuestRound(cur, oldClosedVal, now)) {
+                movedGuests = Number(cur.rec.count) || 0;
+                const gBase = GUEST_PATH + todayStr + '/';
+                if (dstActive) {
+                    upd[gBase + newKey + '/' + dstCur.id + '/count'] = dstActiveGuests + movedGuests;
+                    upd[gBase + newKey + '/' + dstCur.id + '/lastTs'] = stamp;
+                } else {
+                    const rec = Object.assign({}, cur.rec, { table: String(newName), lastTs: stamp, afterClosedAt: newClosedVal });
+                    upd[gBase + newKey + '/' + cur.id] = rec;
+                }
+                upd[gBase + oldKey + '/' + cur.id] = null;
+            }
+        }
+
+        // 5. ย้ายบิลที่แคชเชียร์นับจานค้างไว้ (ถ้ามี)
+        if (hasOpenLines(srcOpen)) {
+            const nr = JSON.parse(JSON.stringify(srcOpen));
+            nr.table = String(newName);
+            nr.updatedAt = stamp;
+            if (dstActiveGuests > 0) {
+                nr.guests = (Number(nr.guests) || 0) + dstActiveGuests;
+                if (nr.segments && (Array.isArray(nr.segments) ? nr.segments.length : Object.keys(nr.segments).length)) {
+                    nr.baseGuests = (Number(nr.baseGuests) || 0) + dstActiveGuests;
+                }
+            }
+            if (newClosedMs > 0 && (!nr.openedAt || tsMs(nr.openedAt) <= newClosedMs)) nr.openedAt = minValidTs;
+            if (nr.linked) {
+                const lk = [], lkSeen = {};
+                String(nr.linked).split(', ').forEach(n => {
+                    n = n.trim(); if (!n) return;
+                    const rn = awayRenameMap[n] || n;
+                    if (!lkSeen[rn]) { lkSeen[rn] = 1; lk.push(rn); }
+                });
+                nr.linked = lk.join(', ');
+            }
+            const nt = 'ย้ายโต๊ะจาก ' + oldName;
+            nr.note = nr.note ? nr.note + ' | ' + nt : nt;
+            upd[POS_PATH + 'open/' + newKey] = nr;
+            upd[POS_PATH + 'open/' + oldKey] = null;
+        } else {
+            if (srcOpen) upd[POS_PATH + 'open/' + oldKey] = null;
+            if (hasOpenLines(dstOpen) && movedGuests > 0) {
+                upd[POS_PATH + 'open/' + newKey + '/guests'] = (Number(dstOpen.guests) || 0) + movedGuests;
+                if (dstOpen.segments && (Array.isArray(dstOpen.segments) ? dstOpen.segments.length : Object.keys(dstOpen.segments).length)) {
+                    upd[POS_PATH + 'open/' + newKey + '/baseGuests'] = (Number(dstOpen.baseGuests) || 0) + movedGuests;
+                }
+                upd[POS_PATH + 'open/' + newKey + '/updatedAt'] = stamp;
+            }
+        }
+
+        if (!nOrders && !awayQty && !movedGuests && !srcCall && !srcOpen) {
+            alert('ไม่พบรายการอาหารหรือบิลของ โต๊ะ ' + oldName + ' ในรอบปัจจุบันครับ');
+            return;
+        }
+
+        // 6. จบรอบโต๊ะเดิม (โต๊ะเดิมว่างทันทีทุกเครื่อง รวมถึงมือถือ QR ลูกค้า) + log
+        upd[POS_PATH + 'lastClosed/' + oldKey] = stamp;
+        upd[BASE_PATH + 'tableSessions/' + oldKey + '/active'] = false;
+        const staffName = localStorage.getItem('staff_name') || '';
+        const logKey = db.ref(POS_PATH + 'tableMoves/' + todayStr).push().key;
+        const moveLog = {
+            fromTable: String(oldName), toTable: String(newName),
+            orders: nOrders, qty: nQty, guests: movedGuests,
+            billAmount: hasOpenLines(srcOpen) ? calcOpenTotal(srcOpen) : 0,
+            staff: staffName, at: stamp, source: 'order'
+        };
+        if (awayMoves.length) {
+            moveLog.awayMoved = awayMoves.map(x => x.oldName + '->' + x.newName).join(', ');
+            moveLog.awayQty = awayQty;
+        }
+        upd[POS_PATH + 'tableMoves/' + todayStr + '/' + logKey] = moveLog;
+
+        await db.ref().update(upd);
     } catch (e) {
-        alert('เปลี่ยนชื่อโต๊ะไม่สำเร็จ: ' + (e && e.message));
+        alert('ย้ายโต๊ะไม่สำเร็จ: ' + (e && e.message));
+    } finally {
+        _tableMoveBusy = false;
     }
 }
 
@@ -2940,6 +3168,18 @@ function initTables() {
     gBtn.style.boxShadow = '0 4px 12px rgba(0,0,0,0.22)';
     gBtn.onclick = () => editGuestCount();
     container.appendChild(gBtn);
+
+    // ปุ่มเปิดโต๊ะ / สร้าง Dynamic QR ให้ลูกค้าสแกนสั่งอาหาร
+    const qrBtn = document.createElement('button');
+    qrBtn.className = 'table-button';
+    qrBtn.innerHTML = '📱 เปิดโต๊ะ QR';
+    qrBtn.style.background = 'linear-gradient(135deg, #d95d24, #f28c38)';
+    qrBtn.style.color = '#fff';
+    qrBtn.style.fontWeight = 'bold';
+    qrBtn.style.border = 'none';
+    qrBtn.style.boxShadow = '0 4px 12px rgba(217,93,36,0.32)';
+    qrBtn.onclick = () => openCustomerQrManager();
+    container.appendChild(qrBtn);
     for (let i = 1; i <= 25; i++) {
         const btn = document.createElement('button');
         btn.className = 'table-button tb-free';
@@ -3997,6 +4237,8 @@ function mmRenderMenuList() {
               (chips || '<span style="color:#bbb;">ยังไม่มีแม่ครัว</span>') +
               '<span class="mm-dt-sep"></span>' +
               '<button class="mm-chip" style="' + nbStyle + '" onclick="mmToggleNbFromMenuTab(&#39;' + safeJ + '&#39;, ' + isSplit + ')">' + nbLabel + '</button>' +
+              '<span class="mm-dt-sep"></span>' +
+              '<button class="mm-chip" style="background:#fff0e8; color:#d95d24; border:2px solid #f6c9b2;" onclick="openMenuMediaModal(&#39;' + safeJ + '&#39;)">🖼️ รูป/ตัวเลือก</button>' +
             '</div>';
         mmBindDrag(row, 'menu', i);
         const handle = row.querySelector('.mm-drag-handle');
@@ -6660,5 +6902,551 @@ function addPreset() {
 /* ================= จบ ยอดขายแยกเมนู/หมวด ================= */
 </script>
 
+<!-- ================= ระบบลูกค้าสั่งเอง (Dynamic QR / Pending Approval / รูป & ตัวเลือกเมนู) ================= -->
+<!-- Modal เปิดโต๊ะ & สร้าง Dynamic QR -->
+<div id="custQrModal" style="display:none; position:fixed; inset:0; z-index:9500; background:rgba(0,0,0,0.65); overflow-y:auto; padding:16px;">
+  <div style="background:#fff; max-width:520px; margin:20px auto; border-radius:18px; overflow:hidden; box-shadow:0 16px 40px rgba(0,0,0,0.3);">
+    <div style="background:linear-gradient(135deg,#d95d24,#f28c38); color:#fff; padding:16px 20px; display:flex; justify-content:space-between; align-items:center;">
+      <span style="font-size:18px; font-weight:700;">📱 เปิดโต๊ะ & สร้าง QR ลูกค้าสั่งอาหาร</span>
+      <button onclick="closeCustomerQrManager()" style="background:rgba(255,255,255,0.22); border:none; color:#fff; width:34px; height:34px; border-radius:50%; font-size:18px; cursor:pointer;">✕</button>
+    </div>
+    <div style="padding:18px 20px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:#f8f9fa; border:1px solid #e0e0e0; border-radius:10px; padding:10px 12px; margin-bottom:14px;">
+        <div style="font-size:13px; font-weight:700; color:#333;">โหมดรับออเดอร์จาก QR:</div>
+        <button id="qrModalAutoApproveBtn" onclick="toggleAutoApproveCustomer()" style="border:1.5px solid #ccc; background:#fff; color:#333; padding:6px 12px; border-radius:999px; font-size:12.5px; font-weight:700; cursor:pointer;"></button>
+      </div>
+      <div style="margin-bottom:12px;">
+        <label style="font-size:13px; font-weight:600; color:#555; display:block; margin-bottom:6px;">เลือกโต๊ะที่ต้องการเปิด / ดู QR Code:</label>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;" id="qrTableQuickGrid"></div>
+        <div style="display:flex; gap:8px; margin-top:10px;">
+          <input id="qrCustomTableInput" type="text" placeholder="หรือพิมพ์ชื่อโต๊ะอื่นๆ (เช่น VIP1)" style="flex:1; padding:8px 12px; border:2px solid #ddd; border-radius:8px; font-size:15px;">
+          <button onclick="generateDynamicQrForTable(document.getElementById('qrCustomTableInput').value)" style="background:#27ae60; color:#fff; border:none; padding:8px 16px; border-radius:8px; font-weight:700; cursor:pointer;">สร้าง QR</button>
+        </div>
+      </div>
+
+      <div id="qrDisplayArea" style="display:none; background:#faf7f2; border:2px dashed #e67e22; border-radius:14px; padding:16px; text-align:center; margin-top:14px;">
+        <div id="qrTableTitle" style="font-size:20px; font-weight:700; color:#d95d24; margin-bottom:4px;"></div>
+        <div id="qrTokenInfo" style="font-size:12px; color:#777; margin-bottom:12px;"></div>
+        <div id="qrCanvasWrap" style="display:inline-block; background:#fff; padding:12px; border-radius:12px; box-shadow:0 4px 12px rgba(0,0,0,0.08);"></div>
+        <div style="margin-top:12px; display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
+          <button onclick="copyQrLink()" style="background:#3498db; color:#fff; border:none; padding:8px 14px; border-radius:8px; font-weight:600; cursor:pointer;">📋 คัดลอกลิงก์</button>
+          <button onclick="rotateCurrentQr()" style="background:#f39c12; color:#fff; border:none; padding:8px 14px; border-radius:8px; font-weight:600; cursor:pointer;">🔄 ออก QR ใหม่</button>
+          <button onclick="closeCurrentQrSession()" style="background:#e74c3c; color:#fff; border:none; padding:8px 14px; border-radius:8px; font-weight:600; cursor:pointer;">🔒 ปิดรับสั่งโต๊ะนี้</button>
+        </div>
+        <div id="qrLinkPreview" style="font-size:11px; color:#888; word-break:break-all; margin-top:10px;"></div>
+      </div>
+
+      <details style="margin-top:14px; font-size:12px; color:#666;">
+        <summary style="cursor:pointer; font-weight:600;">⚙️ ตั้งค่า URL หน้าเมนูลูกค้า (กรณีรันผ่านเว็บ/LAN)</summary>
+        <div style="margin-top:8px; display:flex; gap:6px;">
+          <input id="qrBaseUrlInput" type="text" placeholder="ค่าเริ่มต้น: อัตโนมัติตามลิงก์ปัจจุบัน" style="flex:1; padding:6px 10px; border:1px solid #ccc; border-radius:6px; font-size:12px;">
+          <button onclick="saveQrBaseUrl()" style="background:#2c3e50; color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer;">บันทึก</button>
+        </div>
+      </details>
+    </div>
+  </div>
+</div>
+
+<!-- Modal จัดการรูปภาพ & ตัวเลือกเสริมของเมนู -->
+<div id="menuMediaModal" style="display:none; position:fixed; inset:0; z-index:9600; background:rgba(0,0,0,0.68); overflow-y:auto; padding:16px;">
+  <div style="background:#fff; max-width:540px; margin:20px auto; border-radius:18px; overflow:hidden; box-shadow:0 16px 40px rgba(0,0,0,0.3);">
+    <div style="background:linear-gradient(135deg,#2c3e50,#34495e); color:#fff; padding:15px 20px; display:flex; justify-content:space-between; align-items:center;">
+      <span style="font-size:17px; font-weight:700;">🖼️ รูปภาพ & ตัวเลือก: <span id="mmMediaItemName"></span></span>
+      <button onclick="closeMenuMediaModal()" style="background:rgba(255,255,255,0.2); border:none; color:#fff; width:32px; height:32px; border-radius:50%; font-size:17px; cursor:pointer;">✕</button>
+    </div>
+    <div style="padding:18px 20px;">
+      <div style="font-weight:700; font-size:14px; margin-bottom:8px;">1. รูปภาพเมนู (บีบอัด WebP อัตโนมัติเพื่อประหยัดพื้นที่)</div>
+      <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+        <img id="mmMediaPreview" src="" alt="" style="width:96px; height:72px; object-fit:cover; border-radius:10px; border:1px solid #ddd; background:#f5efe6; display:none;">
+        <div style="flex:1; min-width:200px;">
+          <input id="mmImageUrlInput" type="text" placeholder="วางลิงก์รูปภาพ URL หรืออัปโหลดไฟล์ด้านล่าง" style="width:100%; padding:8px 10px; border:1.5px solid #ddd; border-radius:8px; font-size:13px; box-sizing:border-box;">
+          <div style="display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap;">
+            <label style="background:#e67e22; color:#fff; padding:7px 12px; border-radius:8px; font-size:12px; font-weight:700; cursor:pointer;">
+              📤 เลือกรูปจากเครื่อง
+              <input id="mmImageFileInput" type="file" accept="image/*" style="display:none;" onchange="handleMenuImageFile(event)">
+            </label>
+            <button onclick="clearMenuImageUrl()" style="background:#eee; color:#555; border:none; padding:7px 10px; border-radius:8px; font-size:12px; cursor:pointer;">ลบรูป</button>
+            <span id="mmImageSizeNote" style="font-size:11px; color:#27ae60;"></span>
+          </div>
+        </div>
+      </div>
+
+      <hr style="border:none; border-top:1px solid #eee; margin:16px 0;">
+
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <div style="font-weight:700; font-size:14px;">2. ตัวเลือกเสริม (ให้ลูกค้าจิ้มเลือก)</div>
+        <div style="display:flex; gap:6px;">
+          <button onclick="addOptionGroupPreset('spice')" style="background:#f8f9fa; border:1px solid #ddd; padding:4px 8px; border-radius:6px; font-size:11px; cursor:pointer;">+ ความเผ็ด</button>
+          <button onclick="addOptionGroupPreset('addon')" style="background:#f8f9fa; border:1px solid #ddd; padding:4px 8px; border-radius:6px; font-size:11px; cursor:pointer;">+ พิเศษ/ไข่</button>
+          <button onclick="addEmptyOptionGroup()" style="background:#3498db; color:#fff; border:none; padding:4px 10px; border-radius:6px; font-size:11px; font-weight:700; cursor:pointer;">+ เพิ่มกลุ่ม</button>
+        </div>
+      </div>
+      <div id="mmOptionsEditorList" style="display:flex; flex-direction:column; gap:10px; max-height:240px; overflow-y:auto;"></div>
+
+      <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:8px;">
+        <button onclick="closeMenuMediaModal()" style="background:#eee; color:#333; border:none; padding:10px 16px; border-radius:8px; font-weight:600; cursor:pointer;">ยกเลิก</button>
+        <button onclick="saveMenuMediaAndOptions()" style="background:#27ae60; color:#fff; border:none; padding:10px 20px; border-radius:8px; font-weight:700; cursor:pointer;">💾 บันทึกรูปและตัวเลือก</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  let tableSessions = {};
+  let pendingCustOrders = {};
+  let serviceCallsMap = {};
+  let autoApproveCustomer = localStorage.getItem('cust_auto_approve') === '1';
+  let activeQrTable = null;
+  let lastPendingCount = 0;
+  let lastServiceCount = 0;
+
+  let mediaTargetItem = null;
+  let mediaOptionsDraft = [];
+  let menuImagesMap = {};
+  let menuOptionsMap = {};
+
+  function playCustomerChime() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      [587.33, 880].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.14, ctx.currentTime + i * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.14 + 0.25);
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + i * 0.14);
+        osc.stop(ctx.currentTime + i * 0.14 + 0.26);
+      });
+    } catch (e) {}
+  }
+
+  function randomToken() {
+    return Math.random().toString(36).substring(2, 8);
+  }
+
+  function getCustomerBaseUrl() {
+    const custom = (localStorage.getItem('cust_qr_base_url') || '').trim();
+    if (custom) return custom.replace(/\/+$/, '');
+    const href = window.location.href.split('?')[0];
+    return href.replace(/\/Order\/(index\.html)?$/i, '/customer/index.html');
+  }
+
+  window.saveQrBaseUrl = function () {
+    const v = document.getElementById('qrBaseUrlInput').value.trim();
+    localStorage.setItem('cust_qr_base_url', v);
+    if (activeQrTable) renderQrBox(activeQrTable);
+    alert('บันทึก URL เรียบร้อยแล้ว');
+  };
+
+  function isSessionLive(tableKey, sess) {
+    if (!sess || !sess.active) return false;
+    const lcVal = (typeof POS_LASTC !== 'undefined' && POS_LASTC) ? POS_LASTC[tableKey] : null;
+    const lcMs = lcVal ? tbMs(lcVal) : 0;
+    const createdMs = tbMs(sess.createdAt);
+    if (lcMs && createdMs && createdMs <= lcMs) return false;
+    return true;
+  }
+
+  function renderQrTableGrid() {
+    const grid = document.getElementById('qrTableQuickGrid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    const tableList = [];
+    for (let i = 1; i <= 25; i++) tableList.push(String(i));
+    Object.values(tableSessions || {}).forEach(sess => {
+      if (sess && sess.table && !tableList.includes(String(sess.table)) && isSessionLive(fbKeySafe(sess.table), sess)) {
+        tableList.push(String(sess.table));
+      }
+    });
+    tableList.forEach(t => {
+      const key = fbKeySafe(t);
+      const sess = tableSessions[key];
+      const isActive = isSessionLive(key, sess);
+      const b = document.createElement('button');
+      b.textContent = (isActive ? '🟢 ' : '') + 'โต๊ะ ' + t;
+      b.style.cssText = 'padding:7px 11px; border-radius:8px; border:1.5px solid ' +
+        (isActive ? '#27ae60' : '#ddd') + '; background:' + (isActive ? '#e8f7ee' : '#fff') +
+        '; font-weight:600; cursor:pointer; font-size:13px;';
+      b.onclick = () => {
+        if (isActive) {
+          activeQrTable = t;
+          renderQrBox(t);
+        } else {
+          generateDynamicQrForTable(t);
+        }
+      };
+      grid.appendChild(b);
+    });
+  }
+
+  function updateAutoApproveModalBtn() {
+    const btn = document.getElementById('qrModalAutoApproveBtn');
+    if (!btn) return;
+    btn.textContent = autoApproveCustomer ? '🤖 รับเข้าครัวอัตโนมัติ: เปิด (คลิกเพื่อปิด)' : '👤 พนักงานกดยืนยันก่อนเข้าครัว';
+    btn.style.borderColor = autoApproveCustomer ? '#27ae60' : '#d95d24';
+    btn.style.background = autoApproveCustomer ? '#e8f7ee' : '#fff0e8';
+    btn.style.color = autoApproveCustomer ? '#1e7e34' : '#b84714';
+  }
+
+  window.openCustomerQrManager = function () {
+    document.getElementById('qrBaseUrlInput').value = localStorage.getItem('cust_qr_base_url') || '';
+    updateAutoApproveModalBtn();
+    renderQrTableGrid();
+    if (activeQrTable) renderQrBox(activeQrTable);
+    document.getElementById('custQrModal').style.display = 'block';
+  };
+
+  window.closeCustomerQrManager = function () {
+    document.getElementById('custQrModal').style.display = 'none';
+  };
+
+  window.generateDynamicQrForTable = async function (tableName) {
+    const t = String(tableName || '').trim();
+    if (!t) { alert('กรุณาระบุชื่อโต๊ะ'); return; }
+    // ถามจำนวนคนก่อนเปิดโต๊ะ QR (ใช้ระบบนับจำนวนคนเดิมของร้าน — ถ้าโต๊ะนี้มีรอบเดิมอยู่แล้วจะไม่ถามซ้ำ)
+    if (typeof isDineInTable === 'function' && typeof ensureGuestCount === 'function' && isDineInTable(t)) {
+      if (typeof _guestBusy !== 'undefined' && _guestBusy) return;
+      if (typeof _guestBusy !== 'undefined') _guestBusy = true;
+      let ok = true;
+      try { ok = await ensureGuestCount(t); }
+      catch (e) { console.warn(e); ok = true; }
+      finally { if (typeof _guestBusy !== 'undefined') _guestBusy = false; }
+      if (!ok) return;
+    }
+    const key = fbKeySafe(t);
+    const token = randomToken();
+    const staffName = localStorage.getItem('staff_name') || '';
+    const payload = {
+      table: t,
+      token: token,
+      active: true,
+      createdAt: localStamp(),
+      staff: staffName
+    };
+    db.ref(BASE_PATH + 'tableSessions/' + key).set(payload).then(() => {
+      activeQrTable = t;
+      renderQrBox(t, payload);
+      openCustomerQrManager();
+    }).catch(e => alert('เปิดโต๊ะไม่สำเร็จ: ' + e.message));
+  };
+
+  function renderQrBox(tableName, overrideSess) {
+    const key = fbKeySafe(tableName);
+    const sess = overrideSess || tableSessions[key];
+    const area = document.getElementById('qrDisplayArea');
+    if (!isSessionLive(key, sess)) {
+      area.style.display = 'none';
+      return;
+    }
+    area.style.display = 'block';
+    document.getElementById('qrTableTitle').textContent = 'โต๊ะ ' + sess.table;
+    document.getElementById('qrTokenInfo').textContent = 'Token รอบบิล: ' + sess.token + ' • เปิดเมื่อ ' + (sess.createdAt || '').slice(11, 16);
+
+    const url = getCustomerBaseUrl() + '?table=' + encodeURIComponent(sess.table) + '&token=' + encodeURIComponent(sess.token);
+    document.getElementById('qrLinkPreview').textContent = url;
+
+    const wrap = document.getElementById('qrCanvasWrap');
+    wrap.innerHTML = '';
+    if (typeof QRCode !== 'undefined') {
+      new QRCode(wrap, { text: url, width: 200, height: 200, colorDark: '#2c241e', colorLight: '#ffffff' });
+    } else {
+      wrap.textContent = url;
+    }
+  }
+
+  window.copyQrLink = function () {
+    const url = document.getElementById('qrLinkPreview').textContent;
+    if (!url) return;
+    navigator.clipboard && navigator.clipboard.writeText(url).then(() => alert('คัดลอกลิงก์แล้ว!')).catch(() => prompt('คัดลอกลิงก์:', url));
+  };
+
+  window.rotateCurrentQr = function () {
+    if (!activeQrTable) return;
+    if (confirm('ออก QR Code ใหม่สำหรับโต๊ะ ' + activeQrTable + '? (QR เก่าจะใช้งานไม่ได้ทันที)')) {
+      generateDynamicQrForTable(activeQrTable);
+    }
+  };
+
+  window.closeCurrentQrSession = function () {
+    if (!activeQrTable) return;
+    if (confirm('ปิดรับออเดอร์จาก QR โต๊ะ ' + activeQrTable + '?')) {
+      db.ref(BASE_PATH + 'tableSessions/' + fbKeySafe(activeQrTable) + '/active').set(false).then(() => {
+        document.getElementById('qrDisplayArea').style.display = 'none';
+        openCustomerQrManager();
+      });
+    }
+  };
+
+  window.toggleAutoApproveCustomer = function () {
+    autoApproveCustomer = !autoApproveCustomer;
+    localStorage.setItem('cust_auto_approve', autoApproveCustomer ? '1' : '0');
+    updateAutoApproveModalBtn();
+    renderPendingCustomerOrders();
+    if (autoApproveCustomer) {
+      Object.keys(pendingCustOrders).forEach(id => approvePendingCustomerOrder(id));
+    }
+  };
+
+  window.approvePendingCustomerOrder = function (id) {
+    // ✅ ใช้ Firebase Transaction กันออเดอร์เบิ้ลกรณีพนักงานกดรับพร้อมกัน 2 เครื่อง หรือเปิด Auto-Approve หลายเครื่อง
+    let claimedRec = null;
+    db.ref(BASE_PATH + 'pendingCustomerOrders/' + id).transaction(cur => {
+      if (!cur) return; // มีเครื่องอื่นรับไปแล้ว
+      claimedRec = cur;
+      return null; // ลบออกจากคิวรออนุมัติแบบ atomic
+    }, (err, committed) => {
+      if (err || !committed || !claimedRec) return;
+      const staffName = localStorage.getItem('staff_name') || '';
+      const ts = claimedRec.timestamp || localStamp();
+      (claimedRec.items || []).forEach(it => {
+        const orderData = {
+          table: claimedRec.table,
+          item: it.item,
+          quantity: Number(it.quantity) || 1,
+          comment: it.comment || '',
+          timestamp: ts,
+          status: 'pending',
+          source: 'customer'
+        };
+        if (Number(it.price) > 0) orderData.unitPrice = Number(it.price);
+        if (staffName) orderData.staff = staffName + ' (รับQR)';
+        db.ref(BASE_PATH + 'orders').push(orderData);
+        if (typeof bumpTotal === 'function') bumpTotal(it.item, Number(it.quantity) || 1);
+      });
+    });
+  };
+
+  window.rejectPendingCustomerOrder = function (id) {
+    if (confirm('ปฏิเสธ/ลบออเดอร์ลูกค้าชุดนี้ใช่ไหม?')) {
+      db.ref(BASE_PATH + 'pendingCustomerOrders/' + id).remove();
+    }
+  };
+
+  window.ackServiceCall = function (id) {
+    db.ref(BASE_PATH + 'serviceCalls/' + id).remove();
+  };
+
+  function renderPendingCustomerOrders() {
+    const box = document.getElementById('customerPendingSection');
+    if (!box) return;
+    const entries = Object.entries(pendingCustOrders);
+
+    if (entries.length === 0) {
+      if (autoApproveCustomer) {
+        box.innerHTML = `<div style="background:#e8f7ee; border:1.5px solid #27ae60; border-radius:12px; padding:8px 14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <span style="font-size:13.5px; font-weight:700; color:#1e7e34;">🤖 โหมดรับออเดอร์ QR เข้าครัวอัตโนมัติกำลังเปิดอยู่</span>
+          <button onclick="toggleAutoApproveCustomer()" style="border:1.5px solid #d95d24; background:#fff; color:#b84714; padding:5px 12px; border-radius:999px; font-size:12px; font-weight:700; cursor:pointer;">👤 เปลี่ยนเป็นพนักงานกดยืนยัน</button>
+        </div>`;
+      } else {
+        box.innerHTML = '';
+      }
+      return;
+    }
+
+    let html = `<div style="background:#fff8f2; border:2px solid #d95d24; border-radius:14px; padding:12px 14px; box-shadow:0 4px 14px rgba(217,93,36,0.15);">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <div style="font-size:16px; font-weight:700; color:#d95d24;">📱 ออเดอร์จากลูกค้า รออนุมัติ (${entries.length})</div>
+        <button onclick="toggleAutoApproveCustomer()" style="border:1.5px solid ${autoApproveCustomer ? '#27ae60' : '#ccc'}; background:${autoApproveCustomer ? '#e8f7ee' : '#fff'}; color:${autoApproveCustomer ? '#1e7e34' : '#555'}; padding:5px 10px; border-radius:999px; font-size:12px; font-weight:700; cursor:pointer;">
+          ${autoApproveCustomer ? '🤖 รับเข้าครัวอัตโนมัติ: เปิด' : '👤 โหมดพนักงานกดยืนยัน'}
+        </button>
+      </div>`;
+
+    entries.forEach(([id, rec]) => {
+      const itemsHtml = (rec.items || []).map(it =>
+        `<div style="font-size:14px; padding:2px 0;">• <b>${escHtml(it.item)}</b> × ${Number(it.quantity) || 1} ${it.comment ? `<span style="color:#c0392b;">(${escHtml(it.comment)})</span>` : ''}</div>`
+      ).join('');
+      html += `<div style="background:#fff; border:1px solid #f2d5c4; border-radius:10px; padding:10px 12px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+        <div style="flex:1; min-width:200px;">
+          <div style="font-weight:700; font-size:15px; color:#2c241e;">โต๊ะ ${escHtml(rec.table)} <span style="font-size:12px; color:#888; font-weight:400;">(${(rec.timestamp || '').slice(11, 16)})</span></div>
+          <div style="margin-top:4px;">${itemsHtml}</div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button onclick="approvePendingCustomerOrder('${escJs(id)}')" style="background:#27ae60; color:#fff; border:none; padding:9px 16px; border-radius:9px; font-weight:700; cursor:pointer; font-size:14px;">✅ ส่งเข้าครัว</button>
+          <button onclick="rejectPendingCustomerOrder('${escJs(id)}')" style="background:#e74c3c; color:#fff; border:none; padding:9px 12px; border-radius:9px; font-weight:700; cursor:pointer; font-size:14px;">✕</button>
+        </div>
+      </div>`;
+    });
+    html += '</div>';
+    box.innerHTML = html;
+  }
+
+  function renderServiceCalls() {
+    const box = document.getElementById('serviceCallAlertsSection');
+    if (!box) return;
+    const entries = Object.entries(serviceCallsMap);
+    if (entries.length === 0) { box.innerHTML = ''; return; }
+    box.innerHTML = entries.map(([id, c]) =>
+      `<div style="background:#eef6ff; border:2px solid #2980b9; border-radius:12px; padding:10px 14px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; gap:10px;">
+        <div style="font-size:15px; font-weight:700; color:#1b4f72;">🔔 โต๊ะ ${escHtml(c.table)}: ${escHtml(c.message)} <span style="font-size:12px; font-weight:400; color:#555;">(${(c.timestamp || '').slice(11, 16)})</span></div>
+        <button onclick="ackServiceCall('${escJs(id)}')" style="background:#2980b9; color:#fff; border:none; padding:7px 14px; border-radius:8px; font-weight:700; cursor:pointer;">รับทราบ</button>
+      </div>`
+    ).join('');
+  }
+
+  // ===== Menu Media & Options Modal =====
+  window.openMenuMediaModal = function (itemName) {
+    mediaTargetItem = itemName;
+    const key = fbKeySafe(itemName);
+    document.getElementById('mmMediaItemName').textContent = itemName;
+    const imgObj = menuImagesMap[key] || menuImagesMap[itemName];
+    const url = imgObj && imgObj.url ? imgObj.url : '';
+    document.getElementById('mmImageUrlInput').value = url;
+    document.getElementById('mmImageSizeNote').textContent = '';
+    updateMediaPreview(url);
+
+    mediaOptionsDraft = JSON.parse(JSON.stringify(menuOptionsMap[key] || []));
+    renderOptionsDraft();
+    document.getElementById('menuMediaModal').style.display = 'block';
+  };
+
+  window.closeMenuMediaModal = function () {
+    document.getElementById('menuMediaModal').style.display = 'none';
+    mediaTargetItem = null;
+  };
+
+  function updateMediaPreview(url) {
+    const img = document.getElementById('mmMediaPreview');
+    if (url) { img.src = url; img.style.display = 'block'; }
+    else { img.src = ''; img.style.display = 'none'; }
+  }
+
+  window.clearMenuImageUrl = function () {
+    document.getElementById('mmImageUrlInput').value = '';
+    document.getElementById('mmImageSizeNote').textContent = '';
+    updateMediaPreview('');
+  };
+
+  window.handleMenuImageFile = function (ev) {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function (e) {
+      const img = new Image();
+      img.onload = function () {
+        const maxW = 480, maxH = 360;
+        let w = img.width, h = img.height;
+        const ratio = Math.min(maxW / w, maxH / h, 1);
+        w = Math.round(w * ratio); h = Math.round(h * ratio);
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        let dataUrl = canvas.toDataURL('image/webp', 0.72);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        }
+        const kb = Math.round((dataUrl.length * 3) / 4 / 1024);
+        document.getElementById('mmImageUrlInput').value = dataUrl;
+        document.getElementById('mmImageSizeNote').textContent = 'บีบอัดแล้ว ~' + kb + ' KB';
+        updateMediaPreview(dataUrl);
+      };
+      img.src = e.target.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  function renderOptionsDraft() {
+    const wrap = document.getElementById('mmOptionsEditorList');
+    if (mediaOptionsDraft.length === 0) {
+      wrap.innerHTML = '<div style="font-size:12px; color:#999; text-align:center; padding:10px;">ยังไม่มีตัวเลือกเสริม กดปุ่มด้านบนเพื่อเพิ่มได้ครับ</div>';
+      return;
+    }
+    wrap.innerHTML = mediaOptionsDraft.map((grp, gIdx) => {
+      const choicesStr = (grp.choices || []).map(c => c.extra > 0 ? `${c.label}:${c.extra}` : c.label).join(', ');
+      return `<div style="border:1px solid #ddd; border-radius:10px; padding:10px; background:#fafafa;">
+        <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px;">
+          <input type="text" value="${escHtml(grp.title || '')}" placeholder="หัวข้อ เช่น ความเผ็ด" oninput="updateOptDraftTitle(${gIdx}, this.value)" style="flex:1; padding:5px 8px; border:1px solid #ccc; border-radius:6px; font-size:13px; font-weight:600;">
+          <select onchange="updateOptDraftType(${gIdx}, this.value)" style="padding:5px; border:1px solid #ccc; border-radius:6px; font-size:12px;">
+            <option value="single" ${grp.type !== 'multi' ? 'selected' : ''}>เลือก 1 ข้อ</option>
+            <option value="multi" ${grp.type === 'multi' ? 'selected' : ''}>เลือกหลายข้อ</option>
+          </select>
+          <button onclick="removeOptDraftGroup(${gIdx})" style="background:#e74c3c; color:#fff; border:none; padding:5px 8px; border-radius:6px; cursor:pointer; font-size:12px;">ลบ</button>
+        </div>
+        <input type="text" value="${escHtml(choicesStr)}" placeholder="ตัวเลือกคั่นด้วยลูกน้ำ เช่น เผ็ดน้อย, ปกติ, ไข่ดาว:10" onchange="updateOptDraftChoices(${gIdx}, this.value)" style="width:100%; padding:6px 8px; border:1px solid #ccc; border-radius:6px; font-size:12px; box-sizing:border-box;">
+      </div>`;
+    }).join('');
+  }
+
+  window.updateOptDraftTitle = (i, v) => { mediaOptionsDraft[i].title = v; };
+  window.updateOptDraftType = (i, v) => { mediaOptionsDraft[i].type = v; };
+  window.updateOptDraftChoices = (i, v) => {
+    mediaOptionsDraft[i].choices = v.split(',').map(s => s.trim()).filter(Boolean).map(tok => {
+      const parts = tok.split(':');
+      return { label: parts[0].trim(), extra: parts[1] ? Number(parts[1]) || 0 : 0 };
+    });
+  };
+  window.removeOptDraftGroup = (i) => { mediaOptionsDraft.splice(i, 1); renderOptionsDraft(); };
+  window.addEmptyOptionGroup = () => {
+    mediaOptionsDraft.push({ title: 'ตัวเลือก', type: 'single', choices: [{ label: 'ปกติ', extra: 0 }] });
+    renderOptionsDraft();
+  };
+  window.addOptionGroupPreset = (preset) => {
+    if (preset === 'spice') {
+      mediaOptionsDraft.push({ title: 'ระดับความเผ็ด', type: 'single', choices: [
+        { label: 'ไม่เผ็ด', extra: 0 }, { label: 'เผ็ดน้อย', extra: 0 }, { label: 'เผ็ดปกติ', extra: 0 }, { label: 'เผ็ดมาก', extra: 0 }
+      ]});
+    } else {
+      mediaOptionsDraft.push({ title: 'เพิ่มเติม', type: 'multi', choices: [
+        { label: 'พิเศษ', extra: 15 }, { label: 'ไข่ดาว', extra: 10 }, { label: 'ไข่เจียว', extra: 15 }
+      ]});
+    }
+    renderOptionsDraft();
+  };
+
+  window.saveMenuMediaAndOptions = function () {
+    if (!mediaTargetItem) return;
+    const key = fbKeySafe(mediaTargetItem);
+    const url = document.getElementById('mmImageUrlInput').value.trim();
+    const updates = {};
+    updates[BASE_PATH + 'menuImages/' + key] = url ? { url: url, updatedAt: localStamp() } : null;
+    updates[BASE_PATH + 'menuOptions/' + key] = mediaOptionsDraft.length > 0 ? mediaOptionsDraft : null;
+    db.ref().update(updates).then(() => {
+      closeMenuMediaModal();
+      if (typeof mmShowSaveStatus === 'function') mmShowSaveStatus('✅ บันทึกรูปและตัวเลือกแล้ว');
+    }).catch(e => alert('บันทึกไม่สำเร็จ: ' + e.message));
+  };
+
+  window.addEventListener('load', () => {
+    db.ref(BASE_PATH + 'tableSessions').on('value', snap => {
+      tableSessions = snap.val() || {};
+      if (document.getElementById('custQrModal').style.display === 'block') {
+        renderQrTableGrid();
+        if (activeQrTable) renderQrBox(activeQrTable);
+      }
+    });
+    db.ref(POS_PATH + 'lastClosed').on('value', snap => {
+      if (typeof POS_LASTC !== 'undefined') POS_LASTC = snap.val() || {};
+      if (document.getElementById('custQrModal').style.display === 'block') {
+        renderQrTableGrid();
+        if (activeQrTable) renderQrBox(activeQrTable);
+      }
+    });
+    db.ref(BASE_PATH + 'pendingCustomerOrders').on('value', snap => {
+      pendingCustOrders = snap.val() || {};
+      const count = Object.keys(pendingCustOrders).length;
+      if (autoApproveCustomer && count > 0) {
+        Object.keys(pendingCustOrders).forEach(id => approvePendingCustomerOrder(id));
+        renderPendingCustomerOrders();
+        return;
+      }
+      if (count > lastPendingCount) playCustomerChime();
+      lastPendingCount = count;
+      renderPendingCustomerOrders();
+    });
+    db.ref(BASE_PATH + 'serviceCalls').on('value', snap => {
+      serviceCallsMap = snap.val() || {};
+      const count = Object.keys(serviceCallsMap).length;
+      if (count > lastServiceCount) playCustomerChime();
+      lastServiceCount = count;
+      renderServiceCalls();
+    });
+    db.ref(BASE_PATH + 'menuImages').on('value', snap => { menuImagesMap = snap.val() || {}; });
+    db.ref(BASE_PATH + 'menuOptions').on('value', snap => { menuOptionsMap = snap.val() || {}; });
+  });
+})();
+</script>
 </body>
 </html>
