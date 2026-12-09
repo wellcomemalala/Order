@@ -6937,10 +6937,10 @@ function addPreset() {
       </div>
 
       <details style="margin-top:14px; font-size:12px; color:#666;">
-        <summary style="cursor:pointer; font-weight:600;">⚙️ ตั้งค่า URL หน้าเมนูลูกค้า (กรณีรันผ่านเว็บ/LAN)</summary>
+        <summary style="cursor:pointer; font-weight:600;">⚙️ ตั้งค่า URL หน้าเมนูลูกค้า (ซิงค์อัตโนมัติทุกเครื่อง)</summary>
         <div style="margin-top:8px; display:flex; gap:6px;">
-          <input id="qrBaseUrlInput" type="text" placeholder="ค่าเริ่มต้น: อัตโนมัติตามลิงก์ปัจจุบัน" style="flex:1; padding:6px 10px; border:1px solid #ccc; border-radius:6px; font-size:12px;">
-          <button onclick="saveQrBaseUrl()" style="background:#2c3e50; color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer;">บันทึก</button>
+          <input id="qrBaseUrlInput" type="text" placeholder="เช่น https://customer-waetua.netlify.app/ (ใส่เครื่องเดียวซิงค์ทุกเครื่อง)" style="flex:1; padding:6px 10px; border:1px solid #ccc; border-radius:6px; font-size:12px;">
+          <button onclick="saveQrBaseUrl()" style="background:#2c3e50; color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer; font-weight:600;">บันทึก</button>
         </div>
       </details>
     </div>
@@ -6996,6 +6996,7 @@ function addPreset() {
   let tableSessions = {};
   let pendingCustOrders = {};
   let serviceCallsMap = {};
+  let customerQrBaseUrl = (localStorage.getItem('cust_qr_base_url') || '').trim();
   let autoApproveCustomer = localStorage.getItem('cust_auto_approve') === '1';
   let activeQrTable = null;
   let lastPendingCount = 0;
@@ -7028,17 +7029,29 @@ function addPreset() {
   }
 
   function getCustomerBaseUrl() {
-    const custom = (localStorage.getItem('cust_qr_base_url') || '').trim();
-    if (custom) return custom.replace(/\/+$/, '');
+    const custom = (customerQrBaseUrl || localStorage.getItem('cust_qr_base_url') || '').trim();
+    if (custom) {
+      let clean = custom.replace(/\?.*$/, '').replace(/\/+$/, '');
+      if (!/\.html?$/i.test(clean)) clean += '/';
+      return clean;
+    }
     const href = window.location.href.split('?')[0];
     return href.replace(/\/Order\/(index\.html)?$/i, '/customer/index.html');
   }
 
   window.saveQrBaseUrl = function () {
     const v = document.getElementById('qrBaseUrlInput').value.trim();
+    customerQrBaseUrl = v;
     localStorage.setItem('cust_qr_base_url', v);
-    if (activeQrTable) renderQrBox(activeQrTable);
-    alert('บันทึก URL เรียบร้อยแล้ว');
+    db.ref(BASE_PATH + 'customerQrConfig/qrBaseUrl').set(v)
+      .then(() => {
+        if (activeQrTable) renderQrBox(activeQrTable);
+        alert('✅ บันทึก URL ลงระบบกลางแล้ว เครื่องรับออเดอร์ทุกเครื่องจะเปลี่ยนตามอัตโนมัติครับ');
+      })
+      .catch(e => {
+        if (activeQrTable) renderQrBox(activeQrTable);
+        alert('บันทึกในเครื่องนี้แล้ว แต่ส่งขึ้น Firebase ไม่สำเร็จ: ' + e.message);
+      });
   };
 
   function isSessionLive(tableKey, sess) {
@@ -7092,7 +7105,7 @@ function addPreset() {
   }
 
   window.openCustomerQrManager = function () {
-    document.getElementById('qrBaseUrlInput').value = localStorage.getItem('cust_qr_base_url') || '';
+    document.getElementById('qrBaseUrlInput').value = customerQrBaseUrl || localStorage.getItem('cust_qr_base_url') || '';
     updateAutoApproveModalBtn();
     renderQrTableGrid();
     if (activeQrTable) renderQrBox(activeQrTable);
@@ -7183,6 +7196,7 @@ function addPreset() {
   window.toggleAutoApproveCustomer = function () {
     autoApproveCustomer = !autoApproveCustomer;
     localStorage.setItem('cust_auto_approve', autoApproveCustomer ? '1' : '0');
+    db.ref(BASE_PATH + 'customerQrConfig/autoApprove').set(autoApproveCustomer);
     updateAutoApproveModalBtn();
     renderPendingCustomerOrders();
     if (autoApproveCustomer) {
@@ -7442,6 +7456,42 @@ function addPreset() {
       if (count > lastServiceCount) playCustomerChime();
       lastServiceCount = count;
       renderServiceCalls();
+    });
+    db.ref(BASE_PATH + 'customerQrConfig').on('value', snap => {
+      const cfg = snap.val();
+      if (!cfg) {
+        // อัปเกรดอัตโนมัติ: ถ้าเครื่องนี้เคยตั้งค่าไว้ใน localStorage อยู่แล้ว ให้ซิงค์ขึ้น Firebase ทันทีเพื่อแจกให้ทุกเครื่อง
+        const localUrl = (localStorage.getItem('cust_qr_base_url') || '').trim();
+        const localAuto = localStorage.getItem('cust_auto_approve');
+        if (localUrl || localAuto !== null) {
+          const seed = {};
+          if (localUrl) seed.qrBaseUrl = localUrl;
+          if (localAuto !== null) seed.autoApprove = (localAuto === '1');
+          db.ref(BASE_PATH + 'customerQrConfig').update(seed);
+        }
+        return;
+      }
+      if (typeof cfg.qrBaseUrl === 'string') {
+        customerQrBaseUrl = cfg.qrBaseUrl.trim();
+        localStorage.setItem('cust_qr_base_url', customerQrBaseUrl);
+        const inp = document.getElementById('qrBaseUrlInput');
+        if (inp && document.activeElement !== inp) inp.value = customerQrBaseUrl;
+        if (document.getElementById('custQrModal').style.display === 'block' && activeQrTable) {
+          renderQrBox(activeQrTable);
+        }
+      } else {
+        const localUrl = (localStorage.getItem('cust_qr_base_url') || '').trim();
+        if (localUrl) db.ref(BASE_PATH + 'customerQrConfig/qrBaseUrl').set(localUrl);
+      }
+      if (typeof cfg.autoApprove === 'boolean') {
+        autoApproveCustomer = cfg.autoApprove;
+        localStorage.setItem('cust_auto_approve', autoApproveCustomer ? '1' : '0');
+        updateAutoApproveModalBtn();
+        renderPendingCustomerOrders();
+        if (autoApproveCustomer && Object.keys(pendingCustOrders).length > 0) {
+          Object.keys(pendingCustOrders).forEach(id => approvePendingCustomerOrder(id));
+        }
+      }
     });
     db.ref(BASE_PATH + 'menuImages').on('value', snap => { menuImagesMap = snap.val() || {}; });
     db.ref(BASE_PATH + 'menuOptions').on('value', snap => { menuOptionsMap = snap.val() || {}; });
