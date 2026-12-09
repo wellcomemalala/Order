@@ -3074,12 +3074,25 @@ window.addEventListener('load', () => {
         orders = rawOrders.filter(o => o.table && o.item);
         showTableOrders(); showTotalOrders(); paintTableStatus();
     });
-    db.ref(BASE_PATH + 'completedOrders').on('value', snap => {
-        const val = snap.val();
-        completedOrders = val ? Object.values(val) : [];
-        completedOrdersWithKeys = val ? Object.entries(val).map(([key, data]) => ({ key, data })) : [];
-        showCompletedOrders(); paintTableStatus();
-    });
+    let _coWatchRef = null, _coWatchStart = '';
+    function watchTodayCompletedOrders() {
+        const now = new Date();
+        // ถ้าร้านเปิดข้ามเที่ยงคืน (00:00 - 03:59) ให้ดึงเผื่อตั้งแต่เมื่อวาน เพื่อให้ออเดอร์ก่อนเที่ยงคืนไม่หลุด
+        const baseDate = now.getHours() < 4 ? new Date(now.getTime() - 86400000) : now;
+        const startStr = localDateStr(baseDate);
+        if (_coWatchStart === startStr && _coWatchRef) return;
+        if (_coWatchRef) _coWatchRef.off();
+        _coWatchStart = startStr;
+        _coWatchRef = db.ref(BASE_PATH + 'completedOrders').orderByChild('timestamp').startAt(startStr);
+        _coWatchRef.on('value', snap => {
+            const val = snap.val();
+            completedOrders = val ? Object.values(val) : [];
+            completedOrdersWithKeys = val ? Object.entries(val).map(([key, data]) => ({ key, data })) : [];
+            showCompletedOrders(); paintTableStatus();
+        });
+    }
+    watchTodayCompletedOrders();
+    setInterval(watchTodayCompletedOrders, 60000);
     db.ref(BASE_PATH + 'totalOrders').on('value', snap => { totalOrders = snap.val() || {}; });
     db.ref(BASE_PATH + 'soldOutItems').on('value', snap => {
         soldOutMap = snap.val() || {};
