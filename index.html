@@ -4,6 +4,15 @@
   <meta charset="UTF-8">
    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>รับออเดอร์</title>
+  <!-- PWA: ติดตั้งเป็นแอปลงหน้าจอมือถือ -->
+  <link rel="manifest" href="./manifest.json">
+  <meta name="theme-color" content="#4CAF50">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="รับออเดอร์">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
   <!-- Firebase SDK -->
 <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
 <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
@@ -7508,6 +7517,60 @@ function addPreset() {
     });
     db.ref(BASE_PATH + 'menuImages').on('value', snap => { menuImagesMap = snap.val() || {}; });
     db.ref(BASE_PATH + 'menuOptions').on('value', snap => { menuOptionsMap = snap.val() || {}; });
+  });
+})();
+</script>
+
+<!-- ================= PWA Install & Service Worker (แยกอิสระ ไม่กระทบระบบเดิม) ================= -->
+<div id="pwaInstallPill" style="display:none; position:fixed; bottom:14px; right:14px; z-index:10001; background:linear-gradient(135deg,#667eea,#764ba2); color:#fff; border-radius:999px; box-shadow:0 6px 20px rgba(0,0,0,0.28); font-family:Arial,sans-serif; align-items:center; overflow:hidden;">
+  <button id="pwaInstallActionBtn" type="button" style="background:none; border:none; color:#fff; font-size:14px; font-weight:bold; padding:10px 14px; cursor:pointer; display:flex; align-items:center; gap:6px;">📲 ติดตั้งแอป</button>
+  <button id="pwaInstallCloseBtn" type="button" aria-label="ปิด" style="background:rgba(0,0,0,0.18); border:none; color:#fff; font-size:13px; padding:10px 11px; cursor:pointer;">✕</button>
+</div>
+<script>
+(function() {
+  if ('serviceWorker' in navigator && /^https?:$/i.test(location.protocol)) {
+    window.addEventListener('load', function() {
+      navigator.serviceWorker.register('./sw.js').catch(function() {});
+    });
+  }
+
+  var isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+  if (isStandalone) return;
+
+  var deferredPrompt = null;
+  var pill = document.getElementById('pwaInstallPill');
+  var installBtn = document.getElementById('pwaInstallActionBtn');
+  var closeBtn = document.getElementById('pwaInstallCloseBtn');
+
+  window.addEventListener('beforeinstallprompt', function(e) {
+    e.preventDefault();
+    deferredPrompt = e;
+    if (pill && sessionStorage.getItem('pwa_install_dismissed') !== '1') {
+      pill.style.display = 'inline-flex';
+    }
+  });
+
+  if (installBtn) {
+    installBtn.addEventListener('click', function() {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      deferredPrompt.userChoice.then(function() {
+        deferredPrompt = null;
+        if (pill) pill.style.display = 'none';
+      });
+    });
+  }
+
+  if (closeBtn) {
+    closeBtn.addEventListener('click', function() {
+      sessionStorage.setItem('pwa_install_dismissed', '1');
+      if (pill) pill.style.display = 'none';
+    });
+  }
+
+  window.addEventListener('appinstalled', function() {
+    deferredPrompt = null;
+    if (pill) pill.style.display = 'none';
   });
 })();
 </script>
